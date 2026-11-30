@@ -29,7 +29,7 @@ public class BitBoxFileNoiseConfig implements BitBoxNoiseConfig {
 
     @Override
     public boolean showPairing(String code, DeviceResponse response) throws DeviceException {
-        return response.call();
+        throw new DeviceException("The BitBox02 is not paired, and pairing is not supported by this noise configuration");
     }
 
     @Override

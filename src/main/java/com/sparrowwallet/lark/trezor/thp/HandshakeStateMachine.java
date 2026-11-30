@@ -260,6 +260,11 @@ public class HandshakeStateMachine {
             log.debug("Handshake complete - pairing state: {}", pairingState);
         }
 
+        // A device can only be paired with a host that presents a credential
+        if(state == State.HH3 && pairingState != HandshakeMessages.PairingState.UNPAIRED) {
+            throw new DeviceException("Unexpected pairing state of " + pairingState + " without a matching credential");
+        }
+
         state = State.COMPLETE;
 
         return new Result(

@@ -259,7 +259,7 @@ public class JadeDevice implements Closeable {
         }
     }
 
-    private byte[] serialiseCborRequest(Map<String, Object> request) throws DeviceException {
+    static byte[] serialiseCborRequest(Map<String, Object> request) throws DeviceException {
         CborBuilder cborBuilder = new CborBuilder();
         MapBuilder<CborBuilder> mapBuilder = cborBuilder.addMap();
 
@@ -296,7 +296,7 @@ public class JadeDevice implements Closeable {
                 case String s -> mapBuilder.put(key, s);
                 case Integer i -> mapBuilder.put(key, i);
                 case Long l -> mapBuilder.put(key, l);
-                case Boolean b -> mapBuilder.put(key, b);
+                case Boolean b -> mapBuilder.put(new UnicodeString(key), toSimpleValue(b));
                 case Double v -> mapBuilder.put(key, v);
                 case byte[] bytes -> mapBuilder.put(key, bytes);
                 case null, default -> throw new IllegalArgumentException("Unsupported data type: " + (value == null ? "null" : value.getClass()));
@@ -323,12 +323,17 @@ public class JadeDevice implements Closeable {
                 case String s -> arrayBuilder.add(s);
                 case Integer i -> arrayBuilder.add(i);
                 case Long l -> arrayBuilder.add(l);
-                case Boolean b -> arrayBuilder.add(b);
+                case Boolean b -> arrayBuilder.add(toSimpleValue(b));
                 case Double v -> arrayBuilder.add(v);
                 case byte[] bytes -> arrayBuilder.add(bytes);
                 case null, default -> throw new IllegalArgumentException("Unsupported data type: " + (value == null ? "null" : value.getClass()));
             }
         }
+    }
+
+    private static SimpleValue toSimpleValue(boolean value) {
+        //The SimpleValue constants are mutable and shared across the JVM, so always create a new value
+        return new SimpleValue(value ? SimpleValueType.TRUE : SimpleValueType.FALSE);
     }
 
     private Map<String, Object> readResponse(boolean longTimeout) throws DeviceException {
@@ -408,12 +413,12 @@ public class JadeDevice implements Closeable {
         return Map.of();
     }
 
-    private static void convertToMap(co.nstant.in.cbor.model.Map resultMap, Map<String, Object> result) {
+    static void convertToMap(co.nstant.in.cbor.model.Map resultMap, Map<String, Object> result) {
         for(DataItem resultKey : resultMap.getKeys()) {
             if(resultMap.get(resultKey) instanceof UnicodeString resultString) {
                 result.put(resultKey.toString(), resultString.getString());
             } else if(resultMap.get(resultKey) instanceof SimpleValue resultValue) {
-                result.put(resultKey.toString(), resultValue.getSimpleValueType() == SimpleValueType.TRUE);
+                result.put(resultKey.toString(), resultValue.getValue() == SimpleValueType.TRUE.getValue());
             } else if(resultMap.get(resultKey) instanceof Number resultNumber) {
                 result.put(resultKey.toString(), resultNumber.getValue().intValue());
             }  else if(resultMap.get(resultKey) instanceof ByteString resultBytes) {
@@ -437,7 +442,7 @@ public class JadeDevice implements Closeable {
             if(resultItem instanceof UnicodeString resultString) {
                 result.add(resultString.getString());
             } else if(resultItem instanceof SimpleValue resultValue) {
-                result.add(resultValue.getSimpleValueType() == SimpleValueType.TRUE);
+                result.add(resultValue.getValue() == SimpleValueType.TRUE.getValue());
             } else if(resultItem instanceof Number resultNumber) {
                 result.add(resultNumber.getValue().intValue());
             } else if(resultItem instanceof ByteString resultBytes) {

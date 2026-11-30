@@ -385,7 +385,7 @@ public class BitBox02Client extends HardwareClient {
             bitBox02Device.requireAtLeastVersion(new Version("9.16.0"));
         }
 
-        List<Signature> sigs = new ArrayList<>();
+        Signature[] sigs = new Signature[inputs.size()];
 
         Hww.Request.Builder request = Hww.Request.newBuilder();
         request.setBtcSignInit(Btc.BTCSignInitRequest.newBuilder()
@@ -403,6 +403,12 @@ public class BitBox02Client extends HardwareClient {
         while(true) {
             if(nextResponse.getType() == Btc.BTCSignNextResponse.Type.INPUT) {
                 int inputIndex = nextResponse.getIndex();
+                if(inputIndex < 0 || inputIndex >= inputs.size()) {
+                    throw new DeviceException("Input index out of bounds");
+                }
+                if(sigs[inputIndex] != null) {
+                    throw new DeviceException("Input already signed");
+                }
                 TxInput input = inputs.get(inputIndex);
 
                 Btc.BTCSignInputRequest.Builder btcSignInputRequest = Btc.BTCSignInputRequest.newBuilder()
@@ -451,7 +457,14 @@ public class BitBox02Client extends HardwareClient {
                 }
 
                 if(isInputsPass2) {
-                    sigs.add(new Signature(inputIndex, nextResponse.getSignature().toByteArray()));
+                    if(!nextResponse.getHasSignature()) {
+                        throw new DeviceException("Missing input signature");
+                    }
+                    byte[] signature = nextResponse.getSignature().toByteArray();
+                    if(signature.length != 64) {
+                        throw new DeviceException("Signature must be 64 bytes, not " + signature.length);
+                    }
+                    sigs[inputIndex] = new Signature(inputIndex, signature);
                 }
 
                 if(inputIndex == inputs.size() - 1) {
@@ -514,13 +527,16 @@ public class BitBox02Client extends HardwareClient {
                 }
                 nextResponse = bitBox02Device.msgQuery(request.build(), Hww.Response.ResponseCase.BTC_SIGN_NEXT).getBtcSignNext();
             } else if(nextResponse.getType() == Btc.BTCSignNextResponse.Type.DONE) {
+                if(Arrays.stream(sigs).anyMatch(Objects::isNull)) {
+                    throw new DeviceException("Missing input signature");
+                }
                 break;
             } else {
                 throw new DeviceException("Unexpected response");
             }
         }
 
-        return sigs;
+        return Arrays.asList(sigs);
     }
 
     private boolean isTaproot(Btc.BTCScriptConfigWithKeypath scriptConfig) {

@@ -466,6 +466,7 @@ public class JadeDevice implements Closeable {
         public Map<String, Object> call(Map<?, ?> params);
     }
 
+    // The device chooses the pinserver urls so that users can configure their own pinserver, and encrypts the payload to the pinserver, so the host only relays it
     @SuppressWarnings("unchecked")
     private class HttpRequest implements RpcCallback {
         @Override

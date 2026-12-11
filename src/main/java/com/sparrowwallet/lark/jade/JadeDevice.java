@@ -57,7 +57,7 @@ public class JadeDevice implements Closeable {
 
     public boolean authUser(Network network) throws DeviceException {
         Map<String, Object> params = Map.of("network", getNetwork(network), "epoch", System.currentTimeMillis() / 1000);
-        return rpc("auth_user", params, new HttpRequest(), true, Boolean.class);
+        return rpc("auth_user", params, new HttpRequest(httpClientService), true, Boolean.class);
     }
 
     public ExtendedKey getXpub(Network network, String path) throws DeviceException {
@@ -199,7 +199,7 @@ public class JadeDevice implements Closeable {
         Object result = getResultOrThrow(reply);
 
         if(result instanceof Map<?,?> map && map.get("http_request") instanceof Map<?,?> httpRequestMap && httpRequestMap.get("params") instanceof Map<?, ?> paramsMap) {
-            RpcCallback httpRequestCallback = rpcCallback == null ? new HttpRequest() : rpcCallback;
+            RpcCallback httpRequestCallback = rpcCallback == null ? new HttpRequest(httpClientService) : rpcCallback;
             Map<String, Object> response = httpRequestCallback.call(paramsMap);
             if(response != null) {
                 return rpc((String)httpRequestMap.get("on-reply"), response, httpRequestCallback, longTimeout);
@@ -461,16 +461,37 @@ public class JadeDevice implements Closeable {
         }
     }
 
+    //Unlocking or setting up asks for the PIN on the device before the pin server request is relayed, so a request the host will not relay is reported first
+    public static void checkPinServerRelay(HttpClientService httpClientService, JadeState jadeState) throws DeviceException {
+        if(jadeState != JadeState.READY && jadeState != JadeState.TEMP) {
+            try {
+                httpClientService.getHttpClient(HttpUsage.DEFAULT);
+            } catch(Exception e) {
+                throw getPinServerException(e);
+            }
+        }
+    }
+
+    private static DeviceException getPinServerException(Exception e) {
+        return new DeviceException("Could not reach the Jade pin server" + (e.getMessage() == null ? "" : ": " + e.getMessage()), e);
+    }
+
     @FunctionalInterface
     private static interface RpcCallback {
-        public Map<String, Object> call(Map<?, ?> params);
+        public Map<String, Object> call(Map<?, ?> params) throws DeviceException;
     }
 
     // The device chooses the pinserver urls so that users can configure their own pinserver, and encrypts the payload to the pinserver, so the host only relays it
     @SuppressWarnings("unchecked")
-    private class HttpRequest implements RpcCallback {
+    static class HttpRequest implements RpcCallback {
+        private final HttpClientService httpClientService;
+
+        HttpRequest(HttpClientService httpClientService) {
+            this.httpClientService = httpClientService;
+        }
+
         @Override
-        public Map<String, Object> call(Map<?, ?> params) {
+        public Map<String, Object> call(Map<?, ?> params) throws DeviceException {
             List<String> urls = getUrls(params.get("urls"));
             if(urls.isEmpty()) {
                 log.error("No urls provided in http request");
@@ -485,9 +506,8 @@ public class JadeDevice implements Closeable {
                 return AsyncUtil.getInstance().blockingGet(httpClient.postJson(url, Map.class, Map.of(), params.get("data"))).get();
             } catch(Exception e) {
                 log.error("Error calling " + url, e);
+                throw getPinServerException(e);
             }
-
-            return null;
         }
 
         private List<String> getUrls(Object urls) {

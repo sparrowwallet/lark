@@ -125,6 +125,7 @@ public class JadeClient extends HardwareClient {
             throw new DeviceException("Jade fw version: " + jadeVersion.JADE_VERSION() + " < minimum required version: " + MIN_SUPPORTED_VERSION);
         }
 
+        JadeDevice.checkPinServerRelay(httpClientService, jadeVersion.JADE_STATE());
         jadeDevice.addEntropy();
 
         boolean authenticated = false;

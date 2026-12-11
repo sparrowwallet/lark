@@ -2,6 +2,10 @@ package com.sparrowwallet.lark.jade;
 
 import co.nstant.in.cbor.CborDecoder;
 import co.nstant.in.cbor.model.SimpleValue;
+import com.sparrowwallet.lark.DeviceException;
+import com.sparrowwallet.tern.http.client.HttpClientService;
+import com.sparrowwallet.tern.http.client.HttpUsage;
+import com.sparrowwallet.tern.http.client.JettyHttpClient;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -34,5 +38,39 @@ public class JadeDeviceTest {
         Map<String, Object> result = new LinkedHashMap<>();
         JadeDevice.convertToMap((co.nstant.in.cbor.model.Map)CborDecoder.decode(cbor).getFirst(), result);
         Assertions.assertEquals(Map.of("a", true, "b", false, "c", false, "d", false, "e", List.of(true, false, false)), result);
+    }
+
+    @Test
+    public void testPinServerRequestFailure() throws Exception {
+        HttpClientService httpClientService = new HttpClientService() {
+            @Override
+            public JettyHttpClient getHttpClient(HttpUsage httpUsage) {
+                throw new IllegalStateException("Request refused.");
+            }
+        };
+
+        JadeDevice.HttpRequest httpRequest = new JadeDevice.HttpRequest(httpClientService);
+        Map<String, Object> params = Map.of("urls", List.of("https://jadepin.example/get_pin", "http://jadepin.onion/get_pin"), "data", Map.of("data", "00"));
+        DeviceException e = Assertions.assertThrows(DeviceException.class, () -> httpRequest.call(params));
+        Assertions.assertEquals("Could not reach the Jade pin server: Request refused.", e.getMessage());
+        Assertions.assertNull(httpRequest.call(Map.of("urls", List.of())));
+    }
+
+    @Test
+    public void testPinServerRelayCheck() throws Exception {
+        HttpClientService httpClientService = new HttpClientService() {
+            @Override
+            public JettyHttpClient getHttpClient(HttpUsage httpUsage) {
+                throw new IllegalStateException("Request refused.");
+            }
+        };
+
+        for(JadeState jadeState : new JadeState[] {JadeState.LOCKED, JadeState.UNINIT, JadeState.UNSAVED, null}) {
+            DeviceException e = Assertions.assertThrows(DeviceException.class, () -> JadeDevice.checkPinServerRelay(httpClientService, jadeState));
+            Assertions.assertEquals("Could not reach the Jade pin server: Request refused.", e.getMessage());
+        }
+
+        JadeDevice.checkPinServerRelay(httpClientService, JadeState.READY);
+        JadeDevice.checkPinServerRelay(httpClientService, JadeState.TEMP);
     }
 }

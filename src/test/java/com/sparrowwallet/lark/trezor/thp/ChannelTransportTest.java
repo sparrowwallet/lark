@@ -1,6 +1,7 @@
 package com.sparrowwallet.lark.trezor.thp;
 
 import com.sparrowwallet.lark.DeviceException;
+import com.sparrowwallet.lark.trezor.DeviceWriteTimeoutException;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -169,6 +170,54 @@ public class ChannelTransportTest {
         channelTransport.sendMessage(ControlByte.PacketType.ENCRYPTED_TRANSPORT, new byte[32]);
 
         assertEquals(List.of(ENCRYPTED_TRANSPORT, ENCRYPTED_TRANSPORT), transport.getWrittenControlBytes());
+    }
+
+    /**
+     * A device finishing an operation can stop reading for longer than a write waits, so a message it has
+     * not read must be sent again rather than failing the session.
+     */
+    @Test
+    public void testMessageIsSentAgainWhenDeviceIsNotReading() throws DeviceException {
+        FakeTransport transport = new FakeTransport(CHANNEL_ID);
+        transport.queueWriteSuccess();
+        transport.queueDeviceTimeout(ACK_TIMEOUT_OVERRUN_MS);
+        transport.queueWriteTimeout();
+        transport.queueDeviceMessage(ACK_SEQ0, new byte[0]);
+
+        ChannelTransport channelTransport = new ChannelTransport(transport, CHANNEL_ID);
+        channelTransport.sendMessage(ControlByte.PacketType.ENCRYPTED_TRANSPORT, new byte[32]);
+
+        assertEquals(List.of(ENCRYPTED_TRANSPORT, ENCRYPTED_TRANSPORT), transport.getWrittenControlBytes());
+    }
+
+    @Test
+    public void testDeviceThatNeverReadsFails() {
+        FakeTransport transport = new FakeTransport(CHANNEL_ID);
+        for(int i = 0; i < 20; i++) {
+            transport.queueWriteTimeout();
+        }
+
+        ChannelTransport channelTransport = new ChannelTransport(transport, CHANNEL_ID);
+        assertThrows(DeviceWriteTimeoutException.class, () -> channelTransport.sendMessage(ControlByte.PacketType.ENCRYPTED_TRANSPORT, new byte[32]));
+        assertEquals(List.of(), transport.getWrittenControlBytes());
+    }
+
+    /**
+     * A reply acknowledged while awaiting the acknowledgment of the message it answers has already advanced the
+     * receive sequence, so its retransmission would be discarded. When that acknowledgment cannot be written the
+     * session has to fail rather than send the message again.
+     */
+    @Test
+    public void testAcknowledgmentNotReadIsNotRetried() {
+        FakeTransport transport = new FakeTransport(CHANNEL_ID);
+        transport.queueWriteSuccess();
+        transport.queueWriteTimeout();
+        transport.queueDeviceMessage(ENCRYPTED_TRANSPORT, new byte[32]);
+        transport.queueDeviceMessage(ACK_SEQ0, new byte[0]);
+
+        ChannelTransport channelTransport = new ChannelTransport(transport, CHANNEL_ID);
+        assertThrows(DeviceWriteTimeoutException.class, () -> channelTransport.sendMessage(ControlByte.PacketType.ENCRYPTED_TRANSPORT, new byte[32]));
+        assertEquals(List.of(ENCRYPTED_TRANSPORT), transport.getWrittenControlBytes());
     }
 
     @Test

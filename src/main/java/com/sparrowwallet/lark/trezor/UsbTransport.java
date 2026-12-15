@@ -81,7 +81,7 @@ public class UsbTransport implements Transport {
 
         if(result != LibUsb.SUCCESS) {
             if(result == LibUsb.ERROR_TIMEOUT) {
-                throw new DeviceException("USB write timeout after " + DEFAULT_TIMEOUT + "ms");
+                throw new DeviceWriteTimeoutException("USB write timeout after " + DEFAULT_TIMEOUT + "ms");
             }
             throw new DeviceException("USB write failed: " + LibUsb.strError(result));
         }

@@ -40,14 +40,14 @@ public class TrezorClient extends HardwareClient {
             1 2 3
         """.strip();
 
-    private final List<TrezorMessageBitcoin.InputScriptType> ECDSA_SCRIPT_TYPES = List.of(
+    private static final List<TrezorMessageBitcoin.InputScriptType> ECDSA_SCRIPT_TYPES = List.of(
             TrezorMessageBitcoin.InputScriptType.SPENDADDRESS,
             TrezorMessageBitcoin.InputScriptType.SPENDMULTISIG,
             TrezorMessageBitcoin.InputScriptType.SPENDWITNESS,
             TrezorMessageBitcoin.InputScriptType.SPENDP2SHWITNESS
     );
 
-    private final List<TrezorMessageBitcoin.InputScriptType> SCHNORR_SCRIPT_TYPES = List.of(
+    private static final List<TrezorMessageBitcoin.InputScriptType> SCHNORR_SCRIPT_TYPES = List.of(
             TrezorMessageBitcoin.InputScriptType.SPENDTAPROOT
     );
 
@@ -176,308 +176,320 @@ public class TrezorClient extends HardwareClient {
     PSBT signTransaction(PSBT psbt) throws DeviceException {
         try(TrezorDevice trezorDevice = new TrezorDevice(device, new PassphraseUI(passphrase), trezorModel, noiseConfig)) {
             checkUnlocked(trezorDevice);
+            return signTransaction(trezorDevice, psbt, masterFingerprint);
+        }
+    }
 
-            int passes = 1;
-            int p = 0;
+    static PSBT signTransaction(TrezorDevice trezorDevice, PSBT psbt, String masterFingerprint) throws DeviceException {
+        int passes = 1;
+        int p = 0;
 
-            while(p < passes) {
-                List<TrezorMessageBitcoin.TxInput> inputs = new ArrayList<>();
-                List<Integer> toIgnore = new ArrayList<>();
+        while(p < passes) {
+            List<TrezorMessageBitcoin.TxInput> inputs = new ArrayList<>();
+            List<Integer> toIgnore = new ArrayList<>();
+            List<ChildNumber> signingPath = null; //The path of the first input signed in this pass, which the device takes as the wallet's account for change
 
-                for(int inputIndex = 0; inputIndex < psbt.getPsbtInputs().size(); inputIndex++) {
-                    PSBTInput psbtInput = psbt.getPsbtInputs().get(inputIndex);
+            for(int inputIndex = 0; inputIndex < psbt.getPsbtInputs().size(); inputIndex++) {
+                PSBTInput psbtInput = psbt.getPsbtInputs().get(inputIndex);
 
-                    TrezorMessageBitcoin.TxInput.Builder txInput = TrezorMessageBitcoin.TxInput.newBuilder()
-                            .setPrevHash(ByteString.copyFrom(Utils.reverseBytes(serUInt256(psbtInput.getInput().getOutpoint().getHash().toBigInteger()))))
-                            .setPrevIndex((int)psbtInput.getInput().getOutpoint().getIndex())
-                            .setSequence((int)psbtInput.getInput().getSequenceNumber());
+                TrezorMessageBitcoin.TxInput.Builder txInput = TrezorMessageBitcoin.TxInput.newBuilder()
+                        .setPrevHash(ByteString.copyFrom(Utils.reverseBytes(serUInt256(psbtInput.getInput().getOutpoint().getHash().toBigInteger()))))
+                        .setPrevIndex((int)psbtInput.getInput().getOutpoint().getIndex())
+                        .setSequence((int)psbtInput.getInput().getSequenceNumber());
 
-                    //Determine spend type
-                    TransactionOutput utxo = psbtInput.getUtxo();
-                    if(utxo == null) {
+                //Determine spend type
+                TransactionOutput utxo = psbtInput.getUtxo();
+                if(utxo == null) {
+                    continue;
+                }
+                Script script = utxo.getScript();
+
+                //Check if P2SH
+                boolean p2sh = false;
+                if(ScriptType.P2SH.isScriptType(script)) {
+                    //Lookup redeem script
+                    if(psbtInput.getRedeemScript() == null) {
                         continue;
                     }
-                    Script script = utxo.getScript();
+                    script = psbtInput.getRedeemScript();
+                    p2sh = true;
+                }
 
-                    //Check if P2SH
-                    boolean p2sh = false;
-                    if(ScriptType.P2SH.isScriptType(script)) {
-                        //Lookup redeem script
-                        if(psbtInput.getRedeemScript() == null) {
-                            continue;
+                //Check if segwit
+                Script inputScript = script;
+                Optional<ScriptType> optWitnessType = isWitness(inputScript);
+                if(optWitnessType.isPresent()) {
+                    ScriptType witnessType = optWitnessType.get();
+                    if(witnessType.equals(ScriptType.P2WPKH) || witnessType.equals(ScriptType.P2WSH)) {
+                        if(p2sh) {
+                            txInput.setScriptType(TrezorMessageBitcoin.InputScriptType.SPENDP2SHWITNESS);
+                        } else {
+                            txInput.setScriptType(TrezorMessageBitcoin.InputScriptType.SPENDWITNESS);
                         }
-                        script = psbtInput.getRedeemScript();
-                        p2sh = true;
+                    } else if(witnessType.equals(ScriptType.P2TR)) {
+                        txInput.setScriptType(TrezorMessageBitcoin.InputScriptType.SPENDTAPROOT);
                     }
+                } else {
+                    txInput.setScriptType(TrezorMessageBitcoin.InputScriptType.SPENDADDRESS);
+                }
+                txInput.setAmount(utxo.getValue());
 
-                    //Check if segwit
-                    Script inputScript = script;
-                    Optional<ScriptType> optWitnessType = isWitness(inputScript);
-                    if(optWitnessType.isPresent()) {
-                        ScriptType witnessType = optWitnessType.get();
-                        if(witnessType.equals(ScriptType.P2WPKH) || witnessType.equals(ScriptType.P2WSH)) {
-                            if(p2sh) {
-                                txInput.setScriptType(TrezorMessageBitcoin.InputScriptType.SPENDP2SHWITNESS);
-                            } else {
-                                txInput.setScriptType(TrezorMessageBitcoin.InputScriptType.SPENDWITNESS);
+                //Check if P2WSH
+                boolean p2wsh = false;
+                if(ScriptType.P2WSH.isScriptType(script)) {
+                    //Look up witnessScript
+                    if(psbtInput.getWitnessScript() == null) {
+                        continue;
+                    }
+                    script = psbtInput.getWitnessScript();
+                    p2wsh = true;
+                }
+
+                //Check for multisig
+                Optional<TrezorMessageBitcoin.MultisigRedeemScriptType> optMultisigRedeemScriptType = getMultisig(script, psbt.getExtendedPublicKeys(), psbtInput.getDerivedPublicKeys());
+                if(optMultisigRedeemScriptType.isPresent()) {
+                    txInput.setMultisig(optMultisigRedeemScriptType.get());
+                    if(optWitnessType.isEmpty()) {
+                        if(ScriptType.P2SH.isScriptType(utxo.getScript())) {
+                            txInput.setScriptType(TrezorMessageBitcoin.InputScriptType.SPENDMULTISIG);
+                        } else {
+                            //Cannot sign bare multisig, ignore it
+                            if(!trezorDevice.supportsExternal()) {
+                                throw new DeviceException("Cannot sign bare multisig inputs");
                             }
-                        } else if(witnessType.equals(ScriptType.P2TR)) {
-                            txInput.setScriptType(TrezorMessageBitcoin.InputScriptType.SPENDTAPROOT);
-                        }
-                    } else {
-                        txInput.setScriptType(TrezorMessageBitcoin.InputScriptType.SPENDADDRESS);
-                    }
-                    txInput.setAmount(utxo.getValue());
-
-                    //Check if P2WSH
-                    boolean p2wsh = false;
-                    if(ScriptType.P2WSH.isScriptType(script)) {
-                        //Look up witnessScript
-                        if(psbtInput.getWitnessScript() == null) {
+                            ignoreInput(inputs, toIgnore, inputIndex, txInput);
                             continue;
                         }
-                        script = psbtInput.getWitnessScript();
-                        p2wsh = true;
                     }
+                } else if(optWitnessType.isEmpty() && !ScriptType.P2PKH.isScriptType(script)) {
+                    //Cannot sign unknown spk, ignore it
+                    if(!trezorDevice.supportsExternal()) {
+                        throw new DeviceException("Cannot sign unknown scripts");
+                    }
+                    ignoreInput(inputs, toIgnore, inputIndex, txInput);
+                    continue;
+                } else if(optWitnessType.isPresent() && p2wsh) {
+                    //Cannot sign unknown witness script, ignore it
+                    if(!trezorDevice.supportsExternal()) {
+                        throw new DeviceException("Cannot sign unknown witness versionss");
+                    }
+                    ignoreInput(inputs, toIgnore, inputIndex, txInput);
+                    continue;
+                }
 
-                    //Check for multisig
-                    Optional<TrezorMessageBitcoin.MultisigRedeemScriptType> optMultisigRedeemScriptType = getMultisig(script, psbt.getExtendedPublicKeys(), psbtInput.getDerivedPublicKeys());
-                    if(optMultisigRedeemScriptType.isPresent()) {
-                        txInput.setMultisig(optMultisigRedeemScriptType.get());
-                        if(optWitnessType.isEmpty()) {
-                            if(ScriptType.P2SH.isScriptType(utxo.getScript())) {
-                                txInput.setScriptType(TrezorMessageBitcoin.InputScriptType.SPENDMULTISIG);
-                            } else {
-                                //Cannot sign bare multisig, ignore it
-                                if(!trezorDevice.supportsExternal()) {
-                                    throw new DeviceException("Cannot sign bare multisig inputs");
-                                }
-                                ignoreInput(inputs, toIgnore, inputIndex, txInput);
+                //Find key to sign with
+                boolean found = false; //Whether we have found a key to sign with
+                boolean foundInSigs = false; //Whether we have found one of our keys in the signatures
+                int ourKeys = 0;
+                List<ChildNumber> pathLastOurs = null; //The path of the last key that is ours. We will use this if we need to ignore this input because it is already signed.
+                if(ECDSA_SCRIPT_TYPES.contains(txInput.getScriptType())) {
+                    for(ECKey key : psbtInput.getDerivedPublicKeys().keySet()) {
+                        KeyDerivation keypath = psbtInput.getDerivedPublicKeys().get(key);
+                        if(keypath.getMasterFingerprint().equals(masterFingerprint)) {
+                            pathLastOurs = keypath.getDerivation();
+                            if(psbtInput.getPartialSignatures().containsKey(key)) { //This key already has a signature
+                                foundInSigs = true;
                                 continue;
                             }
+                            if(!found) { //This key does not have a signature, and we don't have a key to sign with yet
+                                txInput.addAllAddressN(keypath.getDerivation().stream().map(ChildNumber::i).toList());
+                                found = true;
+                                if(signingPath == null) {
+                                    signingPath = keypath.getDerivation();
+                                }
+                            }
+                            ourKeys++;
                         }
-                    } else if(optWitnessType.isEmpty() && !ScriptType.P2PKH.isScriptType(script)) {
-                        //Cannot sign unknown spk, ignore it
-                        if(!trezorDevice.supportsExternal()) {
-                            throw new DeviceException("Cannot sign unknown scripts");
-                        }
-                        ignoreInput(inputs, toIgnore, inputIndex, txInput);
-                        continue;
-                    } else if(optWitnessType.isPresent() && p2wsh) {
-                        //Cannot sign unknown witness script, ignore it
-                        if(!trezorDevice.supportsExternal()) {
-                            throw new DeviceException("Cannot sign unknown witness versionss");
-                        }
-                        ignoreInput(inputs, toIgnore, inputIndex, txInput);
-                        continue;
                     }
-
-                    //Find key to sign with
-                    boolean found = false; //Whether we have found a key to sign with
-                    boolean foundInSigs = false; //Whether we have found one of our keys in the signatures
-                    int ourKeys = 0;
-                    List<ChildNumber> pathLastOurs = null; //The path of the last key that is ours. We will use this if we need to ignore this input because it is already signed.
-                    if(ECDSA_SCRIPT_TYPES.contains(txInput.getScriptType())) {
-                        for(ECKey key : psbtInput.getDerivedPublicKeys().keySet()) {
-                            KeyDerivation keypath = psbtInput.getDerivedPublicKeys().get(key);
-                            if(keypath.getMasterFingerprint().equals(masterFingerprint)) {
-                                pathLastOurs = keypath.getDerivation();
-                                if(psbtInput.getPartialSignatures().containsKey(key)) { //This key already has a signature
-                                    foundInSigs = true;
-                                    continue;
-                                }
-                                if(!found) { //This key does not have a signature, and we don't have a key to sign with yet
-                                    txInput.addAllAddressN(keypath.getDerivation().stream().map(ChildNumber::i).toList());
-                                    found = true;
-                                }
+                } else if(SCHNORR_SCRIPT_TYPES.contains(txInput.getScriptType())) {
+                    foundInSigs = psbtInput.getTapKeyPathSignature() != null;
+                    for(ECKey key : psbtInput.getTapDerivedPublicKeys().keySet()) {
+                        Map<KeyDerivation, List<Sha256Hash>> keypath = psbtInput.getTapDerivedPublicKeys().get(key);
+                        for(KeyDerivation keypathKey : keypath.keySet()) {
+                            //Note script path signing is not currently supported
+                            if(key.equals(psbtInput.getTapInternalKey()) && keypathKey.getMasterFingerprint().equals(masterFingerprint)) {
+                                pathLastOurs = keypathKey.getDerivation();
+                                txInput.addAllAddressN(keypathKey.getDerivation().stream().map(ChildNumber::i).toList());
+                                found = true;
                                 ourKeys++;
+                                break;
                             }
                         }
-                    } else if(SCHNORR_SCRIPT_TYPES.contains(txInput.getScriptType())) {
-                        foundInSigs = psbtInput.getTapKeyPathSignature() != null;
-                        for(ECKey key : psbtInput.getTapDerivedPublicKeys().keySet()) {
-                            Map<KeyDerivation, List<Sha256Hash>> keypath = psbtInput.getTapDerivedPublicKeys().get(key);
-                            for(KeyDerivation keypathKey : keypath.keySet()) {
-                                //Note script path signing is not currently supported
-                                if(key.equals(psbtInput.getTapInternalKey()) && keypathKey.getMasterFingerprint().equals(masterFingerprint)) {
-                                    pathLastOurs = keypathKey.getDerivation();
-                                    txInput.addAllAddressN(keypathKey.getDerivation().stream().map(ChildNumber::i).toList());
-                                    found = true;
-                                    ourKeys++;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    //Determine if we need to do more passes to sign everything
-                    if(ourKeys > passes) {
-                        passes = ourKeys;
-                    }
-
-                    if(!found && !foundInSigs) {
-                        //This input is not one of ours
-                        if(!trezorDevice.supportsExternal()) {
-                            throw new DeviceException("Cannot sign external inputs");
-                        }
-                        ignoreInput(inputs, toIgnore, inputIndex, txInput);
-                        continue;
-                    } else if(!found && foundInSigs) {
-                        //All of our keys are in partial_sigs, pick the first key that is ours, sign with it,
-                        //and ignore whatever signature is produced for this input
-                        if(pathLastOurs == null) {
-                            throw new IllegalStateException("Cannot determine path for input " + inputIndex);
-                        }
-                        txInput.addAllAddressN(pathLastOurs.stream().map(ChildNumber::i).toList());
-                        toIgnore.add(inputIndex);
-                    }
-
-                    inputs.add(txInput.build());
-                }
-
-                //Prepare outputs
-                List<TrezorMessageBitcoin.TxOutput> outputs = new ArrayList<>();
-                for(int outputIndex = 0; outputIndex < psbt.getPsbtOutputs().size(); outputIndex++) {
-                    PSBTOutput psbtOutput = psbt.getPsbtOutputs().get(outputIndex);
-                    TransactionOutput out = psbt.getTransaction().getOutputs().get(outputIndex);
-
-                    TrezorMessageBitcoin.TxOutput.Builder txOutput = TrezorMessageBitcoin.TxOutput.newBuilder()
-                            .setAmount(out.getValue())
-                            .setScriptType(TrezorMessageBitcoin.OutputScriptType.PAYTOADDRESS);
-
-                    Address address = out.getScript().getToAddress();
-                    if(address != null) {
-                        txOutput.setAddress(address.toString());
-                    } else if(out.getScript().getChunks().size() >= 2 && out.getScript().getChunks().get(0).getOpcode() == ScriptOpCodes.OP_RETURN) {
-                        txOutput.setScriptType(TrezorMessageBitcoin.OutputScriptType.PAYTOOPRETURN);
-                        txOutput.setOpReturnData(ByteString.copyFrom(Arrays.copyOfRange(out.getScriptBytes(), 2, out.getScriptBytes().length)));
-                    } else {
-                        throw new IllegalArgumentException("Output " + outputIndex + " is not an address");
-                    }
-
-                    //Add the derivation path for change
-                    Optional<ScriptType> optWitnessType = isWitness(out.getScript());
-                    if(optWitnessType.isEmpty() || (optWitnessType.get().equals(ScriptType.P2WPKH) || optWitnessType.get().equals(ScriptType.P2WSH))) {
-                        for(KeyDerivation keypath : psbtOutput.getDerivedPublicKeys().values()) {
-                            if(!keypath.getMasterFingerprint().equals(masterFingerprint)) {
-                                continue;
-                            }
-
-                            if(ScriptType.P2PKH.isScriptType(out.getScript())) {
-                                txOutput.addAllAddressN(keypath.getDerivation().stream().map(ChildNumber::i).toList());
-                                txOutput.clearAddress();
-                            } else if(optWitnessType.isPresent()) {
-                                txOutput.setScriptType(TrezorMessageBitcoin.OutputScriptType.PAYTOWITNESS);
-                                txOutput.addAllAddressN(keypath.getDerivation().stream().map(ChildNumber::i).toList());
-                                txOutput.clearAddress();
-                            } else if(ScriptType.P2SH.isScriptType(out.getScript()) && psbtOutput.getRedeemScript() != null) {
-                                optWitnessType = isWitness(psbtOutput.getRedeemScript());
-                                if(optWitnessType.isPresent() && (optWitnessType.get() == ScriptType.P2WPKH || optWitnessType.get() == ScriptType.P2WSH)) {
-                                    txOutput.setScriptType(TrezorMessageBitcoin.OutputScriptType.PAYTOP2SHWITNESS);
-                                    txOutput.addAllAddressN(keypath.getDerivation().stream().map(ChildNumber::i).toList());
-                                    txOutput.clearAddress();
-                                }
-                            }
-                        }
-                    } else if(optWitnessType.get().equals(ScriptType.P2TR)) {
-                        for(ECKey key : psbtOutput.getTapDerivedPublicKeys().keySet()) {
-                            Map<KeyDerivation, List<Sha256Hash>> keypath = psbtOutput.getTapDerivedPublicKeys().get(key);
-                            for(KeyDerivation keypathKey : keypath.keySet()) {
-                                //Script path change is not supported
-                                if(key.equals(psbtOutput.getTapInternalKey()) && keypathKey.getMasterFingerprint().equals(masterFingerprint)) {
-                                    txOutput.addAllAddressN(keypathKey.getDerivation().stream().map(ChildNumber::i).toList());
-                                    txOutput.setScriptType(TrezorMessageBitcoin.OutputScriptType.PAYTOTAPROOT);
-                                    txOutput.clearAddress();
-                                }
-                            }
-                        }
-                    }
-
-                    //Add multisig info
-                    if(psbtOutput.getWitnessScript() != null || psbtOutput.getRedeemScript() != null) {
-                        Optional<TrezorMessageBitcoin.MultisigRedeemScriptType> optMultisigRedeemScriptType = getMultisig(
-                                psbtOutput.getWitnessScript() != null ? psbtOutput.getWitnessScript() : psbtOutput.getRedeemScript(),
-                                psbt.getExtendedPublicKeys(), psbtOutput.getDerivedPublicKeys());
-                        if(optMultisigRedeemScriptType.isPresent()) {
-                            txOutput.setMultisig(optMultisigRedeemScriptType.get());
-                            if(optWitnessType.isEmpty()) {
-                                txOutput.setScriptType(TrezorMessageBitcoin.OutputScriptType.PAYTOMULTISIG);
-                            }
-                        }
-                    }
-
-                    outputs.add(txOutput.build());
-                }
-
-                //Prepare prev txs
-                Map<Sha256Hash, TrezorDevice.PrevTx> prevTxs = new LinkedHashMap<>();
-                for(PSBTInput psbtInput : psbt.getPsbtInputs()) {
-                    if(psbtInput.getNonWitnessUtxo() != null) {
-                        Transaction prev = psbtInput.getNonWitnessUtxo();
-                        TrezorMessageBitcoin.PrevTx prevTx = TrezorMessageBitcoin.PrevTx.newBuilder()
-                                .setVersion((int)prev.getVersion())
-                                .setLockTime((int)prev.getLocktime())
-                                .setInputsCount(prev.getInputs().size())
-                                .setOutputsCount(prev.getOutputs().size()).build();
-
-                        List<TrezorMessageBitcoin.PrevInput> prevInputs = new ArrayList<>();
-                        for(TransactionInput input : prev.getInputs()) {
-                            TrezorMessageBitcoin.PrevInput prevInput = TrezorMessageBitcoin.PrevInput.newBuilder()
-                                    .setPrevHash(ByteString.copyFrom(Utils.reverseBytes(serUInt256(input.getOutpoint().getHash().toBigInteger()))))
-                                    .setPrevIndex((int)input.getOutpoint().getIndex())
-                                    .setScriptSig(ByteString.copyFrom(input.getScriptBytes()))
-                                    .setSequence((int)input.getSequenceNumber()).build();
-                            prevInputs.add(prevInput);
-                        }
-
-                        List<TrezorMessageBitcoin.PrevOutput> prevOutputs = new ArrayList<>();
-                        for(TransactionOutput output : prev.getOutputs()) {
-                            TrezorMessageBitcoin.PrevOutput prevOutput = TrezorMessageBitcoin.PrevOutput.newBuilder()
-                                    .setAmount(output.getValue())
-                                    .setScriptPubkey(ByteString.copyFrom(output.getScriptBytes())).build();
-                            prevOutputs.add(prevOutput);
-                        }
-
-                        prevTxs.put(Sha256Hash.wrap(Utils.reverseBytes(serUInt256(prev.getTxId().toBigInteger()))), new TrezorDevice.PrevTx(prevTx, prevInputs, prevOutputs));
                     }
                 }
 
-                //Sign the transaction
-                List<TransactionSignature> signatures = trezorDevice.signTx(Network.get(), inputs, outputs, prevTxs,
-                        psbt.getTransaction().getVersion(), psbt.getTransaction().getLocktime());
-
-                for(int inputIndex = 0; inputIndex < psbt.getPsbtInputs().size(); inputIndex++) {
-                    PSBTInput psbtInput = psbt.getPsbtInputs().get(inputIndex);
-                    if(toIgnore.contains(inputIndex)) {
-                        continue;
-                    }
-                    for(ECKey pubKey : psbtInput.getDerivedPublicKeys().keySet()) {
-                        KeyDerivation keypath = psbtInput.getDerivedPublicKeys().get(pubKey);
-                        if(keypath.getMasterFingerprint().equals(masterFingerprint) && !psbtInput.getPartialSignatures().containsKey(pubKey)) {
-                            psbtInput.getPartialSignatures().put(pubKey, signatures.get(inputIndex));
-                            break;
-                        }
-                    }
-                    if(psbtInput.getTapInternalKey() != null && psbtInput.getTapKeyPathSignature() == null) {
-                        psbtInput.setTapKeyPathSignature(signatures.get(inputIndex));
-                    }
+                //Determine if we need to do more passes to sign everything
+                if(ourKeys > passes) {
+                    passes = ourKeys;
                 }
 
-                p++;
+                if(!found && !foundInSigs) {
+                    //This input is not one of ours
+                    if(!trezorDevice.supportsExternal()) {
+                        throw new DeviceException("Cannot sign external inputs");
+                    }
+                    ignoreInput(inputs, toIgnore, inputIndex, txInput);
+                    continue;
+                } else if(!found && foundInSigs) {
+                    //All of our keys are in partial_sigs, pick the first key that is ours, sign with it,
+                    //and ignore whatever signature is produced for this input
+                    if(pathLastOurs == null) {
+                        throw new IllegalStateException("Cannot determine path for input " + inputIndex);
+                    }
+                    txInput.addAllAddressN(pathLastOurs.stream().map(ChildNumber::i).toList());
+                    toIgnore.add(inputIndex);
+                }
+
+                inputs.add(txInput.build());
             }
+
+            //Prepare outputs
+            List<TrezorMessageBitcoin.TxOutput> outputs = new ArrayList<>();
+            for(int outputIndex = 0; outputIndex < psbt.getPsbtOutputs().size(); outputIndex++) {
+                PSBTOutput psbtOutput = psbt.getPsbtOutputs().get(outputIndex);
+                TransactionOutput out = psbt.getTransaction().getOutputs().get(outputIndex);
+
+                TrezorMessageBitcoin.TxOutput.Builder txOutput = TrezorMessageBitcoin.TxOutput.newBuilder()
+                        .setAmount(out.getValue())
+                        .setScriptType(TrezorMessageBitcoin.OutputScriptType.PAYTOADDRESS);
+
+                Address address = out.getScript().getToAddress();
+                if(address != null) {
+                    txOutput.setAddress(address.toString());
+                } else if(out.getScript().getChunks().size() >= 2 && out.getScript().getChunks().get(0).getOpcode() == ScriptOpCodes.OP_RETURN) {
+                    txOutput.setScriptType(TrezorMessageBitcoin.OutputScriptType.PAYTOOPRETURN);
+                    txOutput.setOpReturnData(ByteString.copyFrom(Arrays.copyOfRange(out.getScriptBytes(), 2, out.getScriptBytes().length)));
+                } else {
+                    throw new IllegalArgumentException("Output " + outputIndex + " is not an address");
+                }
+
+                //Add the derivation path for change
+                Optional<ScriptType> optWitnessType = isWitness(out.getScript());
+                if(optWitnessType.isEmpty() || (optWitnessType.get().equals(ScriptType.P2WPKH) || optWitnessType.get().equals(ScriptType.P2WSH))) {
+                    Optional<KeyDerivation> optKeypath = getChangeKeypath(psbtOutput.getDerivedPublicKeys().values(), masterFingerprint, signingPath);
+                    if(optKeypath.isPresent()) {
+                        KeyDerivation keypath = optKeypath.get();
+                        if(ScriptType.P2PKH.isScriptType(out.getScript())) {
+                            txOutput.addAllAddressN(keypath.getDerivation().stream().map(ChildNumber::i).toList());
+                            txOutput.clearAddress();
+                        } else if(optWitnessType.isPresent()) {
+                            txOutput.setScriptType(TrezorMessageBitcoin.OutputScriptType.PAYTOWITNESS);
+                            txOutput.addAllAddressN(keypath.getDerivation().stream().map(ChildNumber::i).toList());
+                            txOutput.clearAddress();
+                        } else if(ScriptType.P2SH.isScriptType(out.getScript()) && psbtOutput.getRedeemScript() != null) {
+                            optWitnessType = isWitness(psbtOutput.getRedeemScript());
+                            if(optWitnessType.isPresent() && (optWitnessType.get() == ScriptType.P2WPKH || optWitnessType.get() == ScriptType.P2WSH)) {
+                                txOutput.setScriptType(TrezorMessageBitcoin.OutputScriptType.PAYTOP2SHWITNESS);
+                                txOutput.addAllAddressN(keypath.getDerivation().stream().map(ChildNumber::i).toList());
+                                txOutput.clearAddress();
+                            }
+                        }
+                    }
+                } else if(optWitnessType.get().equals(ScriptType.P2TR)) {
+                    for(ECKey key : psbtOutput.getTapDerivedPublicKeys().keySet()) {
+                        Map<KeyDerivation, List<Sha256Hash>> keypath = psbtOutput.getTapDerivedPublicKeys().get(key);
+                        for(KeyDerivation keypathKey : keypath.keySet()) {
+                            //Script path change is not supported
+                            if(key.equals(psbtOutput.getTapInternalKey()) && keypathKey.getMasterFingerprint().equals(masterFingerprint)) {
+                                txOutput.addAllAddressN(keypathKey.getDerivation().stream().map(ChildNumber::i).toList());
+                                txOutput.setScriptType(TrezorMessageBitcoin.OutputScriptType.PAYTOTAPROOT);
+                                txOutput.clearAddress();
+                            }
+                        }
+                    }
+                }
+
+                //Add multisig info
+                if(psbtOutput.getWitnessScript() != null || psbtOutput.getRedeemScript() != null) {
+                    Optional<TrezorMessageBitcoin.MultisigRedeemScriptType> optMultisigRedeemScriptType = getMultisig(
+                            psbtOutput.getWitnessScript() != null ? psbtOutput.getWitnessScript() : psbtOutput.getRedeemScript(),
+                            psbt.getExtendedPublicKeys(), psbtOutput.getDerivedPublicKeys());
+                    if(optMultisigRedeemScriptType.isPresent()) {
+                        txOutput.setMultisig(optMultisigRedeemScriptType.get());
+                        if(optWitnessType.isEmpty()) {
+                            txOutput.setScriptType(TrezorMessageBitcoin.OutputScriptType.PAYTOMULTISIG);
+                        }
+                    }
+                }
+
+                outputs.add(txOutput.build());
+            }
+
+            //Prepare prev txs
+            Map<Sha256Hash, TrezorDevice.PrevTx> prevTxs = new LinkedHashMap<>();
+            for(PSBTInput psbtInput : psbt.getPsbtInputs()) {
+                if(psbtInput.getNonWitnessUtxo() != null) {
+                    Transaction prev = psbtInput.getNonWitnessUtxo();
+                    TrezorMessageBitcoin.PrevTx prevTx = TrezorMessageBitcoin.PrevTx.newBuilder()
+                            .setVersion((int)prev.getVersion())
+                            .setLockTime((int)prev.getLocktime())
+                            .setInputsCount(prev.getInputs().size())
+                            .setOutputsCount(prev.getOutputs().size()).build();
+
+                    List<TrezorMessageBitcoin.PrevInput> prevInputs = new ArrayList<>();
+                    for(TransactionInput input : prev.getInputs()) {
+                        TrezorMessageBitcoin.PrevInput prevInput = TrezorMessageBitcoin.PrevInput.newBuilder()
+                                .setPrevHash(ByteString.copyFrom(Utils.reverseBytes(serUInt256(input.getOutpoint().getHash().toBigInteger()))))
+                                .setPrevIndex((int)input.getOutpoint().getIndex())
+                                .setScriptSig(ByteString.copyFrom(input.getScriptBytes()))
+                                .setSequence((int)input.getSequenceNumber()).build();
+                        prevInputs.add(prevInput);
+                    }
+
+                    List<TrezorMessageBitcoin.PrevOutput> prevOutputs = new ArrayList<>();
+                    for(TransactionOutput output : prev.getOutputs()) {
+                        TrezorMessageBitcoin.PrevOutput prevOutput = TrezorMessageBitcoin.PrevOutput.newBuilder()
+                                .setAmount(output.getValue())
+                                .setScriptPubkey(ByteString.copyFrom(output.getScriptBytes())).build();
+                        prevOutputs.add(prevOutput);
+                    }
+
+                    prevTxs.put(Sha256Hash.wrap(Utils.reverseBytes(serUInt256(prev.getTxId().toBigInteger()))), new TrezorDevice.PrevTx(prevTx, prevInputs, prevOutputs));
+                }
+            }
+
+            //Sign the transaction
+            List<TransactionSignature> signatures = trezorDevice.signTx(Network.get(), inputs, outputs, prevTxs,
+                    psbt.getTransaction().getVersion(), psbt.getTransaction().getLocktime());
+
+            for(int inputIndex = 0; inputIndex < psbt.getPsbtInputs().size(); inputIndex++) {
+                PSBTInput psbtInput = psbt.getPsbtInputs().get(inputIndex);
+                if(toIgnore.contains(inputIndex)) {
+                    continue;
+                }
+                for(ECKey pubKey : psbtInput.getDerivedPublicKeys().keySet()) {
+                    KeyDerivation keypath = psbtInput.getDerivedPublicKeys().get(pubKey);
+                    if(keypath.getMasterFingerprint().equals(masterFingerprint) && !psbtInput.getPartialSignatures().containsKey(pubKey)) {
+                        psbtInput.getPartialSignatures().put(pubKey, signatures.get(inputIndex));
+                        break;
+                    }
+                }
+                if(psbtInput.getTapInternalKey() != null && psbtInput.getTapKeyPathSignature() == null) {
+                    psbtInput.setTapKeyPathSignature(signatures.get(inputIndex));
+                }
+            }
+
+            p++;
         }
 
         return psbt;
     }
 
-    private void ignoreInput(List<TrezorMessageBitcoin.TxInput> inputs, List<Integer> toIgnore, int inputIndex, TrezorMessageBitcoin.TxInput.Builder txInput) {
+    private static Optional<KeyDerivation> getChangeKeypath(Collection<KeyDerivation> keypaths, String masterFingerprint, List<ChildNumber> signingPath) {
+        //Keystores on different accounts of the same device share a fingerprint, and the device only recognises change on the account the inputs sign with
+        List<KeyDerivation> ourKeypaths = keypaths.stream().filter(keypath -> keypath.getMasterFingerprint().equals(masterFingerprint)).toList();
+        return ourKeypaths.stream().filter(keypath -> signingPath != null && keypath.getDerivation().size() == signingPath.size() && signingPath.size() > 2
+                && keypath.getDerivation().subList(0, signingPath.size() - 2).equals(signingPath.subList(0, signingPath.size() - 2))).findFirst().or(() -> ourKeypaths.stream().findFirst());
+    }
+
+    private static void ignoreInput(List<TrezorMessageBitcoin.TxInput> inputs, List<Integer> toIgnore, int inputIndex, TrezorMessageBitcoin.TxInput.Builder txInput) {
         txInput.addAllAddressN(KeyDerivation.parsePath(ScriptType.P2WPKH.getDefaultDerivationPath() + "/0/0").stream().map(ChildNumber::i).toList());
         txInput.setScriptType(TrezorMessageBitcoin.InputScriptType.SPENDWITNESS);
         inputs.add(txInput.build());
         toIgnore.add(inputIndex);
     }
 
-    private Optional<TrezorMessageBitcoin.MultisigRedeemScriptType> getMultisig(Script script, Map<ExtendedKey, KeyDerivation> globalXpubs, Map<ECKey, KeyDerivation> derivedPublicKeys) {
+    private static Optional<TrezorMessageBitcoin.MultisigRedeemScriptType> getMultisig(Script script, Map<ExtendedKey, KeyDerivation> globalXpubs, Map<ECKey, KeyDerivation> derivedPublicKeys) {
         if(!ScriptType.MULTISIG.isScriptType(script)) {
             return Optional.empty();
         }

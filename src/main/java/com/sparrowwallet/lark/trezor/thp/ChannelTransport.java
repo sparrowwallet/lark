@@ -2,6 +2,7 @@ package com.sparrowwallet.lark.trezor.thp;
 
 import com.sparrowwallet.lark.DeviceException;
 import com.sparrowwallet.lark.trezor.DeviceTimeoutException;
+import com.sparrowwallet.lark.trezor.DeviceWriteTimeoutException;
 import com.sparrowwallet.lark.trezor.Transport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -25,7 +26,7 @@ public class ChannelTransport {
     /** How long to wait for the device to acknowledge a sent message before sending it again */
     private static final int ACK_TIMEOUT_MS = 500;
 
-    /** How many times to send a message again when it is not acknowledged, or the device is busy */
+    /** How many times to send a message again when it is not acknowledged or read, or the device is busy */
     private static final int MAX_SEND_RETRIES = 5;
 
     /** How long to wait before sending a message again, doubling with each retry */
@@ -79,8 +80,22 @@ public class ChannelTransport {
         // either direction, so send the same packets again rather than failing the session
         int backoffMs = SEND_BACKOFF_MS;
         for(int retries = 0; ; retries++) {
-            for(byte[] packet : packets) {
-                transport.write(packet);
+            try {
+                for(byte[] packet : packets) {
+                    transport.write(packet);
+                }
+            } catch(DeviceWriteTimeoutException e) {
+                // The device stops reading for a while after it finishes an operation such as signing
+                if(retries >= MAX_SEND_RETRIES) {
+                    throw e;
+                }
+
+                if(log.isDebugEnabled()) {
+                    log.debug("Device not reading on channel 0x{}, sending {} again", String.format("%04X", channelId), messageType);
+                }
+
+                backoffMs = backoff(backoffMs);
+                continue;
             }
 
             try {
@@ -104,16 +119,25 @@ public class ChannelTransport {
                 }
             }
 
-            try {
-                Thread.sleep(backoffMs);
-            } catch(InterruptedException e) {
-                //ignore
-            }
-
-            backoffMs = Math.min(backoffMs * 2, MAX_SEND_BACKOFF_MS);
+            backoffMs = backoff(backoffMs);
         }
 
         syncBitSend = !syncBitSend;
+    }
+
+    /**
+     * Wait before sending a message again.
+     *
+     * @return How long to wait before the next retry
+     */
+    private static int backoff(int backoffMs) {
+        try {
+            Thread.sleep(backoffMs);
+        } catch(InterruptedException e) {
+            //ignore
+        }
+
+        return Math.min(backoffMs * 2, MAX_SEND_BACKOFF_MS);
     }
 
     /**

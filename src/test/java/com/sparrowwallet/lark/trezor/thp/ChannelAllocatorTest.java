@@ -100,7 +100,7 @@ public class ChannelAllocatorTest {
         }
 
         @Override
-        public void write(byte[] packet) {
+        public void write(byte[] packet) throws DeviceException {
             super.write(packet);
 
             if(packet[0] == ControlByte.CHANNEL_ALLOCATION_REQ) {

@@ -2,6 +2,7 @@ package com.sparrowwallet.lark.trezor.thp;
 
 import com.sparrowwallet.lark.DeviceException;
 import com.sparrowwallet.lark.trezor.DeviceTimeoutException;
+import com.sparrowwallet.lark.trezor.DeviceWriteTimeoutException;
 import com.sparrowwallet.lark.trezor.Transport;
 
 import java.util.ArrayDeque;
@@ -16,12 +17,14 @@ record DeviceRead(byte[] packet, long delayMs) {}
 
 /**
  * Transport that replays queued device packets, then reports a bounded number of read timeouts
- * before failing outright so that a desynchronised read cannot hang the build.
+ * before failing outright so that a desynchronised read cannot hang the build. Writes succeed unless
+ * an outcome is queued for them.
  */
 class FakeTransport implements Transport {
     private static final int MAX_EMPTY_READS = 3;
 
     private final Deque<DeviceRead> deviceReads = new ArrayDeque<>();
+    private final Deque<Boolean> writeTimeouts = new ArrayDeque<>();
     private final List<byte[]> writtenPackets = new ArrayList<>();
     private final int defaultChannelId;
     private int emptyReads;
@@ -49,6 +52,14 @@ class FakeTransport implements Transport {
         deviceReads.add(new DeviceRead(null, delayMs));
     }
 
+    void queueWriteSuccess() {
+        writeTimeouts.add(false);
+    }
+
+    void queueWriteTimeout() {
+        writeTimeouts.add(true);
+    }
+
     List<Byte> getWrittenControlBytes() {
         List<Byte> controlBytes = new ArrayList<>();
         for(byte[] packet : writtenPackets) {
@@ -61,7 +72,12 @@ class FakeTransport implements Transport {
     }
 
     @Override
-    public void write(byte[] packet) {
+    public void write(byte[] packet) throws DeviceException {
+        Boolean timeout = writeTimeouts.poll();
+        if(timeout != null && timeout) {
+            throw new DeviceWriteTimeoutException("Write timed out");
+        }
+
         writtenPackets.add(packet);
     }
 
